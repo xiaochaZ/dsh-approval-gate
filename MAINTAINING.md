@@ -19,7 +19,7 @@
 | 上游仓库 | `https://github.com/moon09300731/dsh-approval-gate` |
 | 基线版本 | 上游 `main`（提交 `8419bc37`，package version 0.5.2） |
 | 基线提交 | `8419bc37`（2026-08-20） |
-| 本项目版本 | `0.5.4` |
+| 本项目版本 | `0.5.6` |
 | 许可 | MIT（沿用上游，保留原作者版权声明，见 `LICENSE`） |
 
 ## 与原版的差异
@@ -96,7 +96,18 @@ git diff upstream/main --stat                                                   
 
 ## 已知未修（欢迎 PR）
 
-- 学习池（`learning`）仍会因人工放行累积同类样本，宽泛样本会让后续相似操作直接放行（上游 issue #4 P0-1 的另一半）。
 - 黑名单词表未系统性重整（本项目只改匹配方式为词边界）。
-- `diff` / `revert` 的路径校验未加固（路径来自事件记录，未做工作区约束校验）。
-- 路由守卫目前是「回环 + 同源」策略；若宿主将来提供官方鉴权 helper，应改为复用宿主鉴权。
+- 风险判定仍只依据工具名、目标模式与模型/用户填写的说明文本；不解析工具真实参数，存在被说明文字误导的固有局限。
+- `allowlist.json` 的学习机制仍以启发式指纹为准，没有独立沙箱隔离；高安全场景建议保持人工或停用学习。
+- 静态依赖宿主内部 API（`permissionPresets`、`approval/request`、`session.readEvents`、`llm.stream`、`agentDefaultModel`、`webServer`）；DSH 升级后需重跑 `CHANGELOG.md` 与 README 的验证步骤。
+
+## 上游仍有新 issue 时的接续做法（2026-12）
+
+本仓已是独立仓，无法代替上游关闭 issue、置顶或改上游 README；能稳定做的是：
+
+1. **在本仓留一张唯一的存量对照表**：现有 issue #2（「上游存量账」）在每次上游新增 issue/PR 后更新一行；从上游搜来的用户先看到它，避免重复登记。
+2. **上游新 issue 回复统一模板**：先感谢并给出版本事实（npm `dsh-approval-gate` 停在 0.5.0；GitHub 上游 main 停在 0.5.2；已修复并发布的社区版是 `@xiaochaz/dsh-approval-gate` v0.5.6），再贴安装/tgz 直装命令，最后请对方到本仓开新 issue（附 DSH 版本、profile、插件版本、`audit.log` 片段）。只回复与问题直接相关的技术事实，不在每个 issue 下复制整篇公告。
+3. **让上游 owner 做唯一能做的三件事**：请把本仓写进上游 README 顶部（「项目已由 xiaochaZ 接续维护」并附链接）、在 npm 把 `dsh-approval-gate` 的 latest 指向新包或直接发一条 deprecate 说明、或者把仓库/issue 迁移给你（transfer 或加为 maintainer）。owner 无回应时，这三件都不能由本仓单方面完成。
+4. **把入口做小**：本仓 README 顶部与 package 描述已写明社区接续；Release notes 每次附安装命令；新 issue 模板要求版本三要素（DSH 版本 / profile / 插件版本）与 `audit.log` 片段。
+5. **可选的自动化（需用户同意后再上）**：在本仓加一个定时 GitHub Actions，轮询上游 `issues?state=open`，发现新 issue 时在本仓建/更新一张镜像卡或发通知；它只能提醒，不能替上游改 issue。不要为此重新启用 fork 的 issues（当前 fork 镜像仓已设 `has_issues=false`）。
+6. **npm 渠道是最大缺口**：只要 npm 上的 `dsh-approval-gate` 仍是 0.5.0，新用户 `npm install` 就会继续踩旧 bug 来上游报 issue。需要尽快用 npm 账号登录后发布 `@xiaochaz/dsh-approval-gate@0.5.6`（或由 owner deprecate 旧包）；网络/人机验证阻断时只影响这个动作，不影响 GitHub Release 分发。

@@ -694,7 +694,8 @@ window.__ModuleLoader__.load({
           .then(function (res) {
             if (res && res.ok) {
               if (res.status === 'already') showFeedback('权限预设已配置，无需操作')
-              else showFeedback('已写入 cordis.patch.yml，请重启 dsh web 生效（status=' + res.status + '）')
+              else if (res.status === 'updated-preset') showFeedback('已修复 cordis.patch.yml 中的预设顺序/defaultPreset，请重启 DSH 生效（status=' + res.status + '）')
+              else showFeedback('已写入 cordis.patch.yml，请重启 DSH 生效（status=' + res.status + '）')
             } else {
               showFeedback((res && res.error) || '初始化失败', false)
             }
@@ -719,6 +720,7 @@ window.__ModuleLoader__.load({
       const learnHistory = snapshot.learning && snapshot.learning.history ? snapshot.learning.history : {}
       const statKeys = Object.keys(learnStats)
       const histKeys = Object.keys(learnHistory)
+      const setupOk = !!(setup.configured && setup.ordered !== false)
 
       return React.createElement('div', { className: 'ag-set' },
         React.createElement('h3', { className: 'ag-set-title' }, '自动审批'),
@@ -730,19 +732,19 @@ window.__ModuleLoader__.load({
           React.createElement('div', { className: 'ag-set-card-head' },
             React.createElement('div', { className: 'ag-set-card-title' }, '初始化权限预设'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '安装后需在 profile 的 cordis.patch.yml 添加 auto-approve 权限预设（预设表在配置构造时冻结，无法自动扩展）。' +
-              (setup.configured ? '当前已配置 ✓' : '当前未检测到，可一键写入。') +
+              '安装后需在 profile 的 cordis.patch.yml 添加 auto-approve 权限预设（预设表在配置构造时冻结，无法自动扩展）。DSH 0.3.x 还要求把 auto-approve 排在等价的 workspace-write 之前并设置 defaultPreset: auto-approve，否则新会话仍可能落到普通写入模式。' +
+              (setupOk ? '当前已配置 ✓' : (setup.missing ? '当前 profile 还没有 cordis.patch.yml，可一键创建。' : '当前未完整配置，可一键写入/修复。')) +
               (setup.patchPath ? ' 目标文件：' + setup.patchPath : '') +
-              (setup.ambiguous && setup.hint ? ' ⚠ ' + setup.hint : '') +
+              (setup.hint ? ' ⚠ ' + setup.hint : '') +
               (setup.error ? ' 读取失败：' + setup.error : ''))),
           React.createElement('div', { className: 'ag-set-row' },
             React.createElement('button', {
               type: 'button',
-              className: 'ag-set-btn' + (setup.configured ? '' : ' ag-set-btn-primary'),
+              className: 'ag-set-btn' + (setupOk ? '' : ' ag-set-btn-primary'),
               disabled: busy,
               onClick: setupNow,
-            }, setup.configured ? '重新检查' : '一键配置权限预设'),
-            !setup.configured ? React.createElement('span', { className: 'ag-set-note' }, '写入后需重启 dsh web 生效') : null,
+            }, setupOk ? '重新检查' : (setup.hasPreset ? '一键修复权限预设' : '一键配置权限预设')),
+            !setupOk ? React.createElement('span', { className: 'ag-set-note' }, '写入后需重启 DSH 生效') : null,
           ),
         ),
 

@@ -1,7 +1,7 @@
 // fork 自测（零依赖）：用假宿主(ctx)直接驱动插件，覆盖 0.5.3 修复的每条路径。
 // 运行：node test/gate.test.mjs   （退出码 = 失败数）
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -183,6 +183,9 @@ test('P0 一键初始化：[] 占位文件重写为合法预设块', async () =>
   const text = readFileSync(desktopPatch, 'utf8')
   assert.match(text, /auto-approve:/, '应含 auto-approve 预设')
   assert.doesNotMatch(text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))[0], /^\[\]$/, '不能残留空列表')
+  assert.ok(text.indexOf('auto-approve:') < text.indexOf('workspace-write:'), 'auto-approve 必须排在等价的 workspace-write 之前（上游 #29）')
+  assert.match(text, /^ {4}defaultPreset:\s*auto-approve\s*$/m, '必须写入 defaultPreset: auto-approve（上游 #29）')
+  assert.ok(payload.changed.includes('defaultPreset'), '返回体应说明改了 defaultPreset')
 })
 
 // T7：多 profile 同时有 patch 文件时必须拒绝猜测（issue #6 的放大风险）
@@ -223,6 +226,261 @@ test('P1 路由守卫：跨源 403、同源 200', async () => {
   const ok = makeRes()
   await events(makeReq({ headers: { origin: 'http://127.0.0.1:7435', host: '127.0.0.1:7435' } }), ok)
   assert.equal(ok.statusCode, 200)
+})
+
+// T9：DSH 0.3.x 会话事件读取改为异步 readEvents()（snapshotEvents 已 deprecated），并解析 tool/call 路径
+test('P1 DSH 0.3.x readEvents：优先异步 API，取到 tool/call 真实文件路径', async () => {
+  clearAudit()
+  const h = makeHarness({ stream: SAFE_STREAM })
+  const plugin = (await import(pathToFileURL(join(here, '..', 'src', 'index.mjs')).href + '?t=9')).default
+  plugin.apply(h.ctx)
+  let readCalls = 0
+  let snapshotCalls = 0
+  const session = {
+    id: 's-readevents',
+    header: { cwd: '/tmp' },
+    readEvents: async () => {
+      readCalls++
+      return [{ type: 'tool/call', data: { callId: 'call-1', arguments: JSON.stringify({ file_path: 'C:\\outside\\note.txt' }) } }]
+    },
+    snapshotEvents: () => { snapshotCalls++; return [] },
+  }
+  const out = await h.listeners.get('approval/request')(
+    approvalRequest({ agent: { session }, callId: 'call-1', reason: 'escalate sandbox to workspace-write: 写入工作区外文件' }),
+    async () => 'manual',
+  )
+  assert.equal(out, 'allowed-once')
+  assert.equal(readCalls, 1, '应调用 readEvents()')
+  assert.equal(snapshotCalls, 0, '不应再调用已弃用的 snapshotEvents()')
+  const lines = readFileSync(join(dshHome, 'auto-approve', 'events.jsonl'), 'utf8').split('\n').filter(Boolean)
+  const ev = JSON.parse(lines[lines.length - 1])
+  assert.equal(ev.tool, 'pwsh')
+  assert.ok(Array.isArray(ev.files) && ev.files.includes('C:\\outside\\note.txt'), '应从 readEvents 的 tool/call 解析真实路径: ' + JSON.stringify(ev.files))
+})
+
+// T10：已有 permission 条目时，一键初始化补上的 auto-approve 必须排首位，并写 defaultPreset
+test('P0 一键初始化：已有 permission 条目时补 auto-approve（排首位）与 defaultPreset', async () => {
+  const original = [
+    '# user patch',
+    '- id: web-ui-compat',
+    '  disabled: false',
+    '- id: permission',
+    "  name: '@deepseek-ai/dsh-permission-presets'",
+    '  config:',
+    '    presets:',
+    '      workspace-write:',
+    '        sandbox: workspace-write',
+    '        approval: ask',
+    '      danger-full-access:',
+    '        sandbox: danger-full-access',
+    '        approval: never',
+    '- id: web-ui-ssh',
+    '  disabled: false',
+    '',
+  ].join('\n')
+  writeFileSync(desktopPatch, original, 'utf8')
+  const h = makeHarness({ stream: SAFE_STREAM })
+  const plugin = (await import(pathToFileURL(join(here, '..', 'src', 'index.mjs')).href + '?t=10')).default
+  plugin.apply(h.ctx)
+  const setup = h.routes.get('/api/auto-approve/setup')
+  process.env.DSH_PROFILE = 'desktop'
+  try {
+    const before = makeRes()
+    await setup(makeReq({ method: 'GET' }), before)
+    const beforePayload = JSON.parse(before.payload)
+    assert.equal(beforePayload.ok, undefined)
+    assert.equal(beforePayload.configured, false)
+    assert.equal(beforePayload.hasPreset, false)
+    assert.equal(beforePayload.defaultPreset, null)
+
+    const res = makeRes()
+    await setup(makeReq({ method: 'POST' }), res)
+    const payload = JSON.parse(res.payload)
+    assert.equal(payload.ok, true, '应写入成功: ' + res.payload)
+    assert.equal(payload.status, 'added-preset')
+    assert.ok(payload.changed.includes('add-preset'))
+    assert.ok(payload.changed.includes('set-defaultPreset'))
+    const text = readFileSync(desktopPatch, 'utf8')
+    const autoAt = text.indexOf('auto-approve:')
+    const workAt = text.indexOf('workspace-write:')
+    assert.ok(autoAt > 0 && autoAt < workAt, 'auto-approve 必须排在 workspace-write 之前')
+    assert.match(text, /^ {4}defaultPreset:\s*auto-approve\s*$/m)
+    assert.ok(text.indexOf('- id: web-ui-ssh') > text.indexOf('defaultPreset: auto-approve'), 'defaultPreset 必须在 permission 条目内、下一个顶层条目之前')
+    assert.match(text, /^- id: web-ui-compat/m, '原有其他条目应保留')
+
+    const after = makeRes()
+    await setup(makeReq({ method: 'GET' }), after)
+    const afterPayload = JSON.parse(after.payload)
+    assert.equal(afterPayload.configured, true)
+    assert.equal(afterPayload.hasPreset, true)
+    assert.equal(afterPayload.presetFirst, true)
+    assert.equal(afterPayload.defaultPreset, 'auto-approve')
+    assert.equal(afterPayload.hint, undefined)
+
+    const again = makeRes()
+    await setup(makeReq({ method: 'POST' }), again)
+    const againPayload = JSON.parse(again.payload)
+    assert.equal(againPayload.ok, true)
+    assert.equal(againPayload.status, 'already')
+    assert.equal(againPayload.needRestart, false)
+    assert.deepEqual(againPayload.changed, [])
+    assert.equal(readFileSync(desktopPatch, 'utf8'), text, '再次调用不应改动文件')
+  } finally {
+    delete process.env.DSH_PROFILE
+  }
+})
+
+// T11：旧版一键初始化把 auto-approve 追加在末尾且没写/写错 defaultPreset → 一键修复
+test('P0 一键修复：旧版 auto-approve 在末尾且 defaultPreset 指向 workspace-write', async () => {
+  const original = [
+    '- id: permission',
+    "  name: '@deepseek-ai/dsh-permission-presets'",
+    '  config:',
+    '    presets:',
+    '      read-only:',
+    '        sandbox: read-only',
+    '        approval: ask',
+    '      workspace-write:',
+    '        sandbox: workspace-write',
+    '        approval: ask',
+    '      danger-full-access:',
+    '        sandbox: danger-full-access',
+    '        approval: never',
+    '      auto-approve:',
+    '        sandbox: workspace-write',
+    '        approval: ask',
+    '        name: 自动审批（Flash）',
+    '        description: 旧版追加在末尾',
+    '    defaultPreset: workspace-write',
+    '',
+  ].join('\n')
+  writeFileSync(desktopPatch, original, 'utf8')
+  const h = makeHarness({ stream: SAFE_STREAM })
+  const plugin = (await import(pathToFileURL(join(here, '..', 'src', 'index.mjs')).href + '?t=11')).default
+  plugin.apply(h.ctx)
+  const setup = h.routes.get('/api/auto-approve/setup')
+  process.env.DSH_PROFILE = 'desktop'
+  try {
+    const before = makeRes()
+    await setup(makeReq({ method: 'GET' }), before)
+    const beforePayload = JSON.parse(before.payload)
+    assert.equal(beforePayload.configured, false, 'defaultPreset 没指向 auto-approve 时不能报已配置')
+    assert.equal(beforePayload.presetFirst, false)
+    assert.equal(beforePayload.defaultPreset, 'workspace-write')
+    assert.match(beforePayload.hint, /defaultPreset/)
+
+    const res = makeRes()
+    await setup(makeReq({ method: 'POST' }), res)
+    const payload = JSON.parse(res.payload)
+    assert.equal(payload.ok, true, '应修复成功: ' + res.payload)
+    assert.equal(payload.status, 'updated-preset')
+    assert.ok(payload.changed.includes('reorder-preset'))
+    assert.ok(payload.changed.includes('set-defaultPreset'))
+    const text = readFileSync(desktopPatch, 'utf8')
+    assert.ok(text.indexOf('auto-approve:') < text.indexOf('workspace-write:'), 'auto-approve 应被重排到首位')
+    assert.match(text, /^ {4}defaultPreset:\s*auto-approve\s*$/m)
+    assert.match(text, /name: 自动审批（Flash）/, '原有预设内容不应丢失')
+    assert.doesNotMatch(text, /defaultPreset:\s*workspace-write/)
+
+    const again = makeRes()
+    await setup(makeReq({ method: 'POST' }), again)
+    const againPayload = JSON.parse(again.payload)
+    assert.equal(againPayload.ok, true)
+    assert.equal(againPayload.status, 'already')
+    assert.equal(readFileSync(desktopPatch, 'utf8'), text)
+  } finally {
+    delete process.env.DSH_PROFILE
+  }
+})
+
+// T12：新 profile 还没有 cordis.patch.yml —— GET 是正常"未配置"而非报错，POST 创建目录与文件
+test('P1 新 profile：patch 文件不存在时返回 missing 并可一键创建', async () => {
+  const freshDir = join(dshHome, 'profiles', 'fresh')
+  const freshPatch = join(freshDir, 'cordis.patch.yml')
+  const h = makeHarness({ stream: SAFE_STREAM })
+  const plugin = (await import(pathToFileURL(join(here, '..', 'src', 'index.mjs')).href + '?t=12')).default
+  plugin.apply(h.ctx)
+  const setup = h.routes.get('/api/auto-approve/setup')
+  process.env.DSH_PROFILE = 'fresh'
+  try {
+    const before = makeRes()
+    await setup(makeReq({ method: 'GET' }), before)
+    const beforePayload = JSON.parse(before.payload)
+    assert.equal(before.statusCode, 200)
+    assert.equal(beforePayload.configured, false)
+    assert.equal(beforePayload.missing, true)
+    assert.equal(beforePayload.error, undefined, '文件不存在不应作为错误返回')
+    assert.equal(beforePayload.patchPath, freshPatch)
+
+    const res = makeRes()
+    await setup(makeReq({ method: 'POST' }), res)
+    const payload = JSON.parse(res.payload)
+    assert.equal(payload.ok, true, '应创建成功: ' + res.payload)
+    assert.equal(payload.status, 'rewrote-empty')
+    assert.equal(existsSync(freshPatch), true)
+    const text = readFileSync(freshPatch, 'utf8')
+    assert.match(text, /auto-approve:/)
+    assert.match(text, /^ {4}defaultPreset:\s*auto-approve\s*$/m)
+  } finally {
+    delete process.env.DSH_PROFILE
+  }
+})
+
+// T13：DSH 0.3.x 远程执行主机的审批 reason 格式
+test('P1 DSH 0.3.x 远程升权：保留 host/目录并解析干净的 justification', async () => {
+  let userText = ''
+  let systemText = ''
+  const stream = async function* (options) {
+    userText = options.messages[0].content[0].text
+    systemText = options.system
+    yield { type: 'text-delta', text: 'SAFE' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const h = makeHarness({ stream })
+  const plugin = (await import(pathToFileURL(join(here, '..', 'src', 'index.mjs')).href + '?t=13')).default
+  plugin.apply(h.ctx)
+  const out = await h.listeners.get('approval/request')(
+    approvalRequest({ reason: 'escalate sandbox to danger-full-access on prod-ssh in C:\\srv\\app: restart service' }),
+    async () => 'manual',
+  )
+  assert.equal(out, 'allowed-once')
+  assert.match(systemText, /工具/)
+  assert.match(userText, /prod-ssh/)
+  assert.match(userText, /C:\\srv\\app/)
+  assert.match(userText, /restart service/)
+  assert.doesNotMatch(userText, /escalate sandbox to/, '判定输入不应残留协议前缀')
+  const lines = readFileSync(join(dshHome, 'auto-approve', 'events.jsonl'), 'utf8').split('\n').filter(Boolean)
+  const ev = JSON.parse(lines[lines.length - 1])
+  assert.equal(ev.mode, 'danger-full-access')
+  assert.match(ev.justification, /prod-ssh/)
+})
+
+// T14：link:/junction/pnpm 链接安装时 ESM 真实路径不含 profiles/<name>；
+// 沙箱内不能创建 junction，用「profile 内独立安装副本」覆盖同一条反查分支（真实路径不同，按包名/版本唯一命中）。
+test('P0 link/独立安装：按 node_modules 入口识别 desktop，不误报 ambiguous', async () => {
+  const repoRoot = join(here, '..')
+  const linkParent = join(dshHome, 'profiles', 'desktop', 'node_modules', '@xiaochaz')
+  const linkPath = join(linkParent, 'dsh-approval-gate')
+  mkdirSync(linkPath, { recursive: true })
+  copyFileSync(join(repoRoot, 'package.json'), join(linkPath, 'package.json'))
+  writeFileSync(desktopPatch, '[]\n', 'utf8')
+  writeFileSync(headlessPatch, '[]\n', 'utf8')
+  const h = makeHarness({ stream: SAFE_STREAM })
+  const plugin = (await import(pathToFileURL(join(here, '..', 'src', 'index.mjs')).href + '?t=14')).default
+  plugin.apply(h.ctx)
+  const setup = h.routes.get('/api/auto-approve/setup')
+  const before = makeRes()
+  await setup(makeReq({ method: 'GET' }), before)
+  const beforePayload = JSON.parse(before.payload)
+  assert.equal(beforePayload.ambiguous, false, '应能识别自身 profile: ' + before.payload)
+  assert.equal(beforePayload.source, 'installed-path')
+  assert.equal(beforePayload.profile, 'desktop')
+  const res = makeRes()
+  await setup(makeReq({ method: 'POST' }), res)
+  const payload = JSON.parse(res.payload)
+  assert.equal(payload.ok, true, '应写入 desktop 而非拒绝: ' + res.payload)
+  assert.match(readFileSync(desktopPatch, 'utf8'), /auto-approve:/)
+  assert.equal(readFileSync(headlessPatch, 'utf8'), '[]\n', '不得改 headless')
 })
 
 let failed = 0

@@ -4,6 +4,28 @@
 基线：上游 `main`（提交 `8419bc37`，version 0.5.2）。npm 上的 0.5.0 落后于 main（缺文件快照 B 层等），因此本项目以 main 为基线。
 条目里标注的「上游 PR #N / issue #N」指上游仓库对应的提交与报告。
 
+## 0.5.6
+
+### 适配 DSH 0.3.x（在 0.3.0-rc.3 桌面端核对）
+
+- **预设顺序与 `defaultPreset`（上游 #29、#30 建议 4）**：一键初始化写出的 `auto-approve` 现在排在旋钮完全相同的 `workspace-write` 之前，并显式写入 `defaultPreset: auto-approve`。旧版 0.5.3–0.5.5 把 `auto-approve` 追加在末尾、且不写 `defaultPreset`，新会话会默认落到 `workspace-write`，导致 `preset === 'auto-approve'` 不成立、门控静默跳过。设置页「一键配置」现在也会把旧文件重排到首位并修正 `defaultPreset`（写前留 `.bak-approval-gate`）。
+- **`configured` 判据收紧**：不再只做 `text.includes('auto-approve:')`，改为「预设存在 且 `defaultPreset` 指向 `auto-approve`」；未设默认、默认指向别处、顺序靠后都会给出明确提示。
+- **新 profile 缺 `cordis.patch.yml`（上游 #27 补充）**：`GET /api/auto-approve/setup` 返回 `missing: true` 而不是 fs 报错；`POST` 会创建目录与文件，不再二次 `ENOENT`。
+- **`link:`/junction/pnpm 链接安装的 profile 识别**：ESM 的 `import.meta.url` 是真实路径、不含 `profiles/<name>`，旧逻辑会落入多 profile 歧义。现在反查各 profile 的 `node_modules/@xiaochaz/dsh-approval-gate`（真实路径相同，或同包名同版本的唯一独立安装）确定安装来源；仍无法唯一确定时保留拒绝猜测的保护。
+- **会话事件读取迁移到异步 `readEvents()`**：DSH 0.3.x 把同步 `snapshotEvents()` 标为 deprecated；新代码优先 `await session.readEvents()`，旧宿主回退 `snapshotEvents()`/`session.events`。
+- **远程执行主机的审批 `reason`**：DSH 0.3.x 格式为 `escalate sandbox to <mode> on <host> in <directory>: <justification>`，现可正确拆分（含 Windows 盘符目录），并把主机/目录带入判定输入与操作指纹。
+- **路由显式 `auth: 'required'`**：与 DSH 0.2.2-rc.2+ / 0.3.x WebServer 默认一致，避免未来默认值变化时 `/api/auto-approve/*` 变成匿名可访问。
+- **兼容说明**：DSH 0.3.0 新增内置实验性 Auto review（保留预设名 `auto`，默认关闭），与本插件的 `auto-approve` 是两套独立机制；本插件不占用也不改写 `auto` 预设。
+
+### 仍然准确的上游 #29 / #30 报告项
+
+- `permissionPresets.current(session.events)` 传参错误、`reasoningEffort:'off'` 不支持的降级、profile 路径硬编码 `profiles/web`：这三项本仓自 **0.5.3** 起已分别修复（`current(session)`、首个不支持错误即去掉 effort 重试并记住、自身路径→环境变量→扫描且多候选拒绝猜）。0.5.0 与上游 v0.5.2 仍然有这些 bug，本仓 0.5.6 无需重复修。
+- DSH 0.3.x 起 `permission/preset` 是持久记录，`derive()` 在记录仍匹配时优先保留该选择；因此旧会话若早已记录 `workspace-write`，改 `defaultPreset` 不会追溯修改它，需要在会话权限下拉里切换或新建会话。
+
+### 测试
+
+- `test/gate.test.mjs` 从 8 条扩到 14 条：新增异步 `readEvents()` 路径解析、已有 permission 条目补齐、旧版末尾预设+错误 defaultPreset 的修复、新 profile 缺文件创建、远程升权 reason、独立安装 profile 识别。
+
 ## 0.5.5
 
 ### 收紧「学习池」：宽泛样本不再自动放行

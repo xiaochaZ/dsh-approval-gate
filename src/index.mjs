@@ -30,9 +30,9 @@
  *   $DSH_HOME/auto-approve/learning.json   学习状态（跨会话持久化）
  *   $DSH_HOME/auto-approve/audit.log       审计（追加式）
  */
-import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const NAME = 'dsh-approval-gate'
@@ -54,6 +54,36 @@ function installedProfileName() {
     const i = parts.lastIndexOf('profiles')
     if (i >= 0 && parts[i + 1] && parts[i + 2] === 'node_modules') return parts[i + 1]
   } catch { /* 非 file: 协议或测试环境 → 走环境变量/扫描兜底 */ }
+  // DSH 桌面端/本机开发常用 link:（Windows junction）安装：ESM 的 import.meta.url 是解析后的真实路径，
+  // 不含 profiles/<name>，上面的判断会落空。此时反过来检查每个 profile 的 node_modules 入口：
+  // realpath 与插件真实根目录一致的那个 profile 就是安装来源（pnpm store 链接同样适用）。
+  try {
+    const selfRoot = dirname(dirname(fileURLToPath(import.meta.url)))
+    const selfReal = realpathSync(selfRoot).toLowerCase()
+    let selfVersion = ''
+    try { selfVersion = JSON.parse(readFileSync(join(selfRoot, 'package.json'), 'utf8')).version || '' } catch { /* 读不到版本就不比版本 */ }
+    const root = join(DSH_HOME, 'profiles')
+    const hits = []
+    for (const name of readdirSync(root)) {
+      for (const pkg of ['@xiaochaz/dsh-approval-gate', 'dsh-approval-gate']) {
+        try {
+          const candidate = join(root, name, 'node_modules', ...pkg.split('/'))
+          let matched = false
+          try { matched = realpathSync(candidate).toLowerCase() === selfReal } catch { /* 不是链接实体的路径（或孤立链接） */ }
+          if (!matched) {
+            // 某些包管理器/手工安装会在 profile 内放真实副本而非链接：同包名同版本且仅出现在一个 profile 时也认它。
+            try {
+              const installed = JSON.parse(readFileSync(join(candidate, 'package.json'), 'utf8'))
+              matched = (installed.name === '@xiaochaz/dsh-approval-gate' || installed.name === 'dsh-approval-gate') && (!selfVersion || installed.version === selfVersion)
+            } catch { /* 该 profile 没装此包 */ }
+          }
+          if (matched) { hits.push(name); break }
+        } catch { /* 该 profile 没有安装这个包，或入口不是目录 */ }
+      }
+    }
+    const unique = [...new Set(hits)]
+    if (unique.length === 1) return unique[0]
+  } catch { /* 测试临时目录或没有 profiles 目录 → 走环境变量/扫描兜底 */ }
   return ''
 }
 
@@ -291,13 +321,18 @@ const AUTO_APPROVE_PRESET_YAML = `      auto-approve:
         name: 自动审批（Flash）
         description: Flash 预判写入/命令是否不可回补：安全自动批准，有风险转人工审批。
 `
-// 无 permission 条目时追加的完整预设块
+// 无 permission 条目时追加的完整预设块。
+// DSH 0.3.0 的 permission-presets：多个预设旋钮相同时，最后记录的预设仍匹配则优先；
+// 但新会话若没有记录（或记录已不匹配），derive() 取声明顺序里第一个匹配项。
+// 因此 auto-approve 必须排在旋钮完全相同的 workspace-write 之前，并显式写 defaultPreset，
+// 否则一键初始化后新会话仍落到 workspace-write，门控条件 preset === 'auto-approve' 不成立（上游 #29）。
 const FULL_PERMISSION_BLOCK = `
 # ── 自动审批模式（dsh-approval-gate）─────────────────────────
 - id: permission
   name: '@deepseek-ai/dsh-permission-presets'
   config:
     presets:
+` + AUTO_APPROVE_PRESET_YAML + `
       read-only:
         sandbox: read-only
         approval: ask
@@ -307,6 +342,7 @@ const FULL_PERMISSION_BLOCK = `
       danger-full-access:
         sandbox: danger-full-access
         approval: never
+    defaultPreset: auto-approve
 `
 
 // 自动放行事件序号（进程内递增，重启后从现有文件恢复，避免与历史重复）
@@ -513,6 +549,56 @@ function getRulesSnapshot() {
   }
 }
 
+/**
+ * 文本级解析 permission 条目里的 auto-approve 状态（不引入 YAML 依赖）。
+ * 只认 indent 6 的预设键与 indent 4 的 defaultPreset，够覆盖 DSH 生成的 cordis.patch.yml 形态。
+ */
+function inspectAutoApprovePreset(text) {
+  const result = {
+    hasPermissionEntry: false,
+    hasPresetsKey: false,
+    hasPreset: false,
+    presetFirst: false,
+    presetNames: [],
+    defaultPreset: ''
+  }
+  const lines = String(text || '').split('\n')
+  let permIdx = -1
+  for (let i = 0; i < lines.length; i++) {
+    if (/^- id:\s*permission\s*$/.test(lines[i])) { permIdx = i; break }
+  }
+  if (permIdx === -1) return result
+  result.hasPermissionEntry = true
+  let entryEnd = lines.length
+  for (let i = permIdx + 1; i < lines.length; i++) {
+    if (/^- /.test(lines[i])) { entryEnd = i; break }
+  }
+  let presetsIdx = -1
+  for (let i = permIdx + 1; i < entryEnd; i++) {
+    if (/^ {4}presets:\s*$/.test(lines[i])) { presetsIdx = i; break }
+  }
+  if (presetsIdx !== -1) {
+    result.hasPresetsKey = true
+    for (let i = presetsIdx + 1; i < entryEnd; i++) {
+      const line = lines[i]
+      if (/^\s*$/.test(line) || /^\s*#/.test(line)) continue
+      if (/^ {0,4}\S/.test(line)) break
+      const m = line.match(/^ {6}['"]?([A-Za-z0-9_.-]+)['"]?:\s*/)
+      if (m) result.presetNames.push(m[1])
+    }
+    result.hasPreset = result.presetNames.includes('auto-approve')
+    result.presetFirst = result.hasPreset && result.presetNames[0] === 'auto-approve'
+  }
+  for (let i = permIdx + 1; i < entryEnd; i++) {
+    const m = lines[i].match(/^ {4}defaultPreset:\s*(.*)$/)
+    if (m) {
+      result.defaultPreset = m[1].replace(/\s+#.*$/, '').trim().replace(/^['"]|['"]$/g, '')
+      break
+    }
+  }
+  return result
+}
+
 /** 检查权限预设是否已配置（供设置页初始化卡片） */
 function getSetupState() {
   const resolved = resolveProfilePatchPath()
@@ -524,11 +610,43 @@ function getSetupState() {
     candidates: resolved.candidates || [],
     ambiguous: Boolean(resolved.ambiguous)
   }
+  const hints = []
   if (state.ambiguous) {
-    state.hint = '检测到多个 profile 都有 cordis.patch.yml（' + state.candidates.join(', ') + '）。为避免写错文件已停止自动猜测：请在 allowlist.json 里设置 profilePatchPath，或设置环境变量 DSH_PROFILE / DSH_PROFILE_DIR 后重试。'
+    hints.push('检测到多个 profile 都有 cordis.patch.yml（' + state.candidates.join(', ') + '）。为避免写错文件已停止自动猜测：请在 allowlist.json 里设置 profilePatchPath，或设置环境变量 DSH_PROFILE / DSH_PROFILE_DIR 后重试。')
   }
   try {
-    state.configured = readFileSync(resolved.path, 'utf8').includes('auto-approve:')
+    let text = ''
+    let missing = false
+    try {
+      text = readFileSync(resolved.path, 'utf8')
+    } catch (error) {
+      // 新 profile 还没有 cordis.patch.yml 是正常初态，不是错误；一键初始化会创建目录与文件（上游 #27 补充）
+      if (error && error.code === 'ENOENT') missing = true
+      else throw error
+    }
+    if (missing) {
+      state.missing = true
+      hints.push('profile 的 cordis.patch.yml 尚不存在，点击「一键配置权限预设」会创建。')
+      if (hints.length) state.hint = hints.join(' ')
+      return state
+    }
+    const info = inspectAutoApprovePreset(text)
+    state.hasPreset = info.hasPreset
+    state.presetFirst = info.presetFirst
+    state.presetNames = info.presetNames
+    state.defaultPreset = info.defaultPreset || null
+    state.ordered = Boolean(info.hasPreset && info.presetFirst)
+    // configured 不再只看「文本里出现过 auto-approve:」：必须预设存在且 defaultPreset 指向它，
+    // 否则新会话默认仍绕过门控（上游 #29 缺陷 B）。
+    state.configured = Boolean(info.hasPreset && info.defaultPreset === 'auto-approve')
+    if (!info.hasPreset) hints.push('尚未写入 auto-approve 预设，门控不会生效。')
+    else if (!info.presetFirst) hints.push('auto-approve 排在其它预设之后，遇到等价预设时可能被先匹配项遮蔽；点一键配置会把它重排到 presets 首位。')
+    if (info.hasPreset && info.defaultPreset !== 'auto-approve') {
+      hints.push(info.defaultPreset
+        ? 'defaultPreset 当前是 ' + info.defaultPreset + '，新会话默认不会进入自动审批。'
+        : '未设置 defaultPreset，新会话默认仍会落到工作区写入预设。')
+    }
+    if (hints.length) state.hint = hints.join(' ')
   } catch (error) {
     state.error = String((error && error.message) || error)
   }
@@ -536,9 +654,10 @@ function getSetupState() {
 }
 
 /**
- * 一键初始化：在 cordis.patch.yml 中写入 auto-approve 权限预设（文本级操作，保留注释格式）。
+ * 一键初始化/修复：在 cordis.patch.yml 中写入 auto-approve 权限预设（文本级操作，保留注释格式）。
  * issue #6：0.5.0 对根节点为 []（或空文件）的 patch 做纯文本尾部追加 → 生成非法 YAML，
  * 宿主起不来且 Web UI 也进不去。这里先识别空占位并整体重写，写前留备份。
+ * 0.5.6：缺文件时创建；已有旧版写入的 auto-approve 时补齐 defaultPreset 并重排到 presets 首位（上游 #29/#30）。
  */
 function ensureAutoApprovePreset() {
   const resolved = resolveProfilePatchPath()
@@ -555,15 +674,8 @@ function ensureAutoApprovePreset() {
 
   const patchPath = resolved.path
   try {
-    const text = readFileSync(patchPath, 'utf8')
-    if (text.includes('auto-approve:')) return { ok: true, status: 'already', needRestart: false, patchPath }
-
-    // 写前备份：写坏了用户能自己回滚（issue #6 的补救前提）
-    try {
-      writeFileSync(patchPath + '.bak-approval-gate', text, 'utf8')
-    } catch { /* 备份失败不阻断，但下面仍会做结构校验 */ }
-
-    // 空文件 / 只有注释 / 根节点为 [] 的占位 patch → 整体重写（追加会得到非法 YAML）
+    const existed = existsSync(patchPath)
+    const text = existed ? readFileSync(patchPath, 'utf8') : ''
     const meaningful = text
       .split('\n')
       .map((line) => line.trim())
@@ -571,9 +683,12 @@ function ensureAutoApprovePreset() {
     const isEmptyPlaceholder = meaningful.length === 0 || (meaningful.length === 1 && meaningful[0] === '[]')
 
     if (isEmptyPlaceholder) {
-      const next = FULL_PERMISSION_BLOCK + AUTO_APPROVE_PRESET_YAML
-      writeFileSync(patchPath, next, 'utf8')
-      return { ok: true, status: 'rewrote-empty', needRestart: true, patchPath }
+      mkdirSync(dirname(patchPath), { recursive: true })
+      if (existed) {
+        try { writeFileSync(patchPath + '.bak-approval-gate', text, 'utf8') } catch { /* 备份失败不阻断 */ }
+      }
+      writeFileSync(patchPath, FULL_PERMISSION_BLOCK, 'utf8')
+      return { ok: true, status: 'rewrote-empty', needRestart: true, patchPath, changed: ['preset', 'defaultPreset'] }
     }
 
     const lines = text.split('\n')
@@ -582,41 +697,121 @@ function ensureAutoApprovePreset() {
       if (/^- id:\s*permission\s*$/.test(lines[i])) { permIdx = i; break }
     }
 
-    if (permIdx === -1) {
-      // 无 permission 条目：追加完整预设块
-      const next = text.replace(/\s*$/, '') + '\n' + FULL_PERMISSION_BLOCK + AUTO_APPROVE_PRESET_YAML
-      writeFileSync(patchPath, next, 'utf8')
-      return { ok: true, status: 'added-entry', needRestart: true, patchPath }
-    }
+    let next = ''
+    let status = 'already'
+    const changes = []
 
-    // 有 permission 条目：在其 presets 块末尾插入 auto-approve
-    // presets 子项缩进 6；找到 presets: 后的最后一个缩进 ≥6 的连续行，在其后插入
-    let presetsIdx = -1
-    for (let i = permIdx; i < lines.length; i++) {
-      if (/^ {4}presets:\s*$/.test(lines[i])) { presetsIdx = i; break }
-      if (i > permIdx && /^- /.test(lines[i]) && !/^ {2,}- /.test(lines[i])) break // 下一个顶层条目
+    if (permIdx === -1) {
+      // 无 permission 条目：追加完整预设块（已含 auto-approve + defaultPreset）
+      next = text.replace(/\s*$/, '') + '\n' + FULL_PERMISSION_BLOCK
+      status = 'added-entry'
+      changes.push('permission-entry', 'preset', 'defaultPreset')
+    } else {
+      const before = inspectAutoApprovePreset(lines.join('\n'))
+      let entryEnd = lines.length
+      for (let i = permIdx + 1; i < lines.length; i++) {
+        if (/^- /.test(lines[i])) { entryEnd = i; break }
+      }
+      let presetsIdx = -1
+      for (let i = permIdx + 1; i < entryEnd; i++) {
+        if (/^ {4}presets:\s*$/.test(lines[i])) { presetsIdx = i; break }
+      }
+      if (presetsIdx === -1 && !before.hasPreset) {
+        return { ok: false, status: 'no-presets-key', needRestart: false, patchPath, error: 'permission 条目缺少 presets 键，请手动添加' }
+      }
+
+      // 1) 已有 auto-approve 但排在后面：整块移到 presets 首位（上游 #29 缺陷 A）
+      if (before.hasPreset && !before.presetFirst && presetsIdx !== -1) {
+        let autoStart = -1
+        for (let i = presetsIdx + 1; i < entryEnd; i++) {
+          if (/^ {6}['"]?auto-approve['"]?:\s*/.test(lines[i])) { autoStart = i; break }
+        }
+        if (autoStart !== -1) {
+          let autoEnd = autoStart + 1
+          while (autoEnd < entryEnd && (/^ {8,}\S/.test(lines[autoEnd]) || /^ {8,}#/.test(lines[autoEnd]))) autoEnd++
+          let firstKey = -1
+          for (let i = presetsIdx + 1; i < entryEnd; i++) {
+            if (/^\s*$/.test(lines[i]) || /^\s*#/.test(lines[i])) continue
+            if (/^ {6}\S/.test(lines[i])) { firstKey = i; break }
+            if (/^ {0,4}\S/.test(lines[i])) break
+          }
+          if (firstKey !== -1 && firstKey < autoStart) {
+            const block = lines.splice(autoStart, autoEnd - autoStart)
+            lines.splice(firstKey, 0, ...block)
+            changes.push('reorder-preset')
+          }
+        }
+      }
+
+      // 2) 没有 auto-approve：插到 presets: 之后的第一位（与等价的 workspace-write 并存时不致被遮蔽）
+      if (!before.hasPreset) {
+        if (presetsIdx === -1) {
+          return { ok: false, status: 'no-presets-key', needRestart: false, patchPath, error: 'permission 条目缺少 presets 键，请手动添加' }
+        }
+        lines.splice(presetsIdx + 1, 0, AUTO_APPROVE_PRESET_YAML.replace(/\n$/, ''))
+        changes.push('add-preset')
+      }
+
+      // 3) defaultPreset 必须指向 auto-approve（上游 #29 缺陷 B / #30 建议 4）
+      entryEnd = lines.length
+      for (let i = permIdx + 1; i < lines.length; i++) {
+        if (/^- /.test(lines[i])) { entryEnd = i; break }
+      }
+      let defIdx = -1
+      for (let i = permIdx + 1; i < entryEnd; i++) {
+        if (/^ {4}defaultPreset:\s*/.test(lines[i])) { defIdx = i; break }
+      }
+      if (defIdx === -1) {
+        let pIdx = -1
+        for (let i = permIdx + 1; i < entryEnd; i++) {
+          if (/^ {4}presets:\s*$/.test(lines[i])) { pIdx = i; break }
+        }
+        if (pIdx === -1) {
+          return { ok: false, status: 'no-presets-key', needRestart: false, patchPath, error: 'permission 条目缺少 presets 键，无法定位 defaultPreset 的插入位置' }
+        }
+        let insertAt = pIdx
+        for (let i = pIdx + 1; i < entryEnd; i++) {
+          const line = lines[i]
+          if (/^\s*$/.test(line)) continue
+          if (/^ {6,}\S/.test(line) || /^ {6,}#/.test(line)) { insertAt = i; continue }
+          break
+        }
+        lines.splice(insertAt + 1, 0, '    defaultPreset: auto-approve')
+        changes.push('set-defaultPreset')
+      } else {
+        const currentDefault = lines[defIdx].replace(/^ {4}defaultPreset:\s*/, '').replace(/\s+#.*$/, '').trim().replace(/^['"]|['"]$/g, '')
+        if (currentDefault !== 'auto-approve') {
+          lines[defIdx] = '    defaultPreset: auto-approve'
+          changes.push('set-defaultPreset')
+        }
+      }
+
+      next = lines.join('\n')
+      if (changes.length === 0) {
+        return {
+          ok: true,
+          status: 'already',
+          needRestart: false,
+          patchPath,
+          changed: [],
+          hasPreset: true,
+          presetFirst: true,
+          defaultPreset: 'auto-approve'
+        }
+      }
+      status = before.hasPreset ? 'updated-preset' : 'added-preset'
     }
-    if (presetsIdx === -1) {
-      return { ok: false, status: 'no-presets-key', needRestart: false, patchPath, error: 'permission 条目缺少 presets 键，请手动添加' }
-    }
-    // 从 presetsIdx 往下找最后一个 presets 子项行（缩进 6 且非注释空行），直到顶层条目/文件尾
-    let insertAt = presetsIdx
-    for (let i = presetsIdx + 1; i < lines.length; i++) {
-      const line = lines[i]
-      if (/^ {6}\S/.test(line) || /^ {8}\S/.test(line)) { insertAt = i; continue }
-      if (/^ {0,4}\S/.test(line) && !/^ {6,}\S/.test(line)) break // 缩进 <6 的非空行 = 离开 presets 区
-      if (/^\s*$/.test(line)) continue
-    }
-    lines.splice(insertAt + 1, 0, AUTO_APPROVE_PRESET_YAML.replace(/\n$/, ''))
-    const next = lines.join('\n')
 
     // 结构校验：写出的文件必须仍能被 YAML 顶层列表结构接受（缩进为 2 的倍数、无 Tab）
     if (/\t/.test(next)) {
-      writeFileSync(patchPath + '.bak-approval-gate', text, 'utf8')
-      return { ok: false, status: 'would-break-yaml', needRestart: false, patchPath, error: '插入后会引入 Tab 缩进（YAML 非法），已放弃写入；原文件已备份为 cordis.patch.yml.bak-approval-gate' }
+      return { ok: false, status: 'would-break-yaml', needRestart: false, patchPath, error: '插入后会引入 Tab 缩进（YAML 非法），已放弃写入；原文件未改动' }
     }
+    if (existed) {
+      try { writeFileSync(patchPath + '.bak-approval-gate', text, 'utf8') } catch { /* 备份失败不阻断，但下面仍会做结构校验 */ }
+    }
+    mkdirSync(dirname(patchPath), { recursive: true })
     writeFileSync(patchPath, next, 'utf8')
-    return { ok: true, status: 'added-preset', needRestart: true, patchPath }
+    return { ok: true, status, needRestart: true, patchPath, changed: changes }
   } catch (error) {
     return { ok: false, status: 'error', needRestart: false, patchPath, error: String((error && error.message) || error) }
   }
@@ -895,11 +1090,26 @@ function looksDeny(text) {
   })
 }
 
-// reason 格式：`escalate sandbox to <mode>: <justification>`
+// reason 格式：
+//   本地：`escalate sandbox to <mode>: <justification>`
+//   DSH 0.3.x 远程执行主机：`escalate sandbox to <mode> on <host.name> in <host.directory>: <justification>`
+// 远程格式里目录可能是 Windows 盘符路径（带冒号），所以只按「冒号 + 空白」切分 justification。
 function parseReason(reason) {
-  const m = String(reason || '').match(/escalate\s+sandbox\s+to\s+([^\s:]+):?\s*([\s\S]*)/i)
-  if (m) return { mode: m[1], justification: (m[2] || '').trim() }
-  return { mode: '', justification: String(reason || '') }
+  const raw = String(reason || '')
+  let m = raw.match(/^\s*escalate\s+sandbox\s+to\s+([^\s:]+)\s+on\s+(.+?)\s+in\s+(.+?):\s+([\s\S]*)$/i)
+  if (m) {
+    const justification = (m[4] || '').trim()
+    return {
+      mode: m[1],
+      host: m[2],
+      hostDirectory: m[3],
+      // 保留主机/目录给判定模型和操作指纹：远程生产机与本地同名命令的风险不同。
+      justification: '远程主机 ' + m[2] + ' 的目录 ' + m[3] + '：' + justification
+    }
+  }
+  m = raw.match(/^\s*escalate\s+sandbox\s+to\s+([^\s:]+)\s*:\s*([\s\S]*)$/i)
+  if (m) return { mode: m[1], host: '', hostDirectory: '', justification: (m[2] || '').trim() }
+  return { mode: '', host: '', hostDirectory: '', justification: raw.trim() }
 }
 
 // 规则匹配：tool / mode / category / contains 均满足（缺省表示任意）
@@ -1029,7 +1239,9 @@ export default {
       }
     }
 
-    const registerRoute = (options) => ctx.webServer.register(Object.assign({}, options, { handler: apiGuard(options.handler) }))
+    // DSH 0.2.2-rc.2+ / 0.3.x：WebServer 路由默认 auth='required'（浏览器携带登录 Cookie）。
+    // 显式声明 required，避免未来宿主默认值变化时 /api/auto-approve/* 变成匿名可访问。
+    const registerRoute = (options) => ctx.webServer.register(Object.assign({ auth: 'required' }, options, { handler: apiGuard(options.handler) }))
 
     // ---- 自动放行事件 API（client 审查界面轮询；按会话过滤 + since 增量） ----
     let offEventsRoute = null
@@ -1635,18 +1847,22 @@ export default {
         const reason = String(req.reason || '')
         const { mode, justification } = parseReason(reason)
         const sessionId = typeof session.id === 'string' ? session.id : ''
-        // 会话事件：0.2.x 起 session.events 不再是稳定访问器（issue #16/#1）→ 优先 snapshotEvents()，再退回 events 数组
-        const sessionEvents = (() => {
-          try {
-            if (typeof session.snapshotEvents === 'function') {
-              const snapshot = session.snapshotEvents()
-              if (Array.isArray(snapshot)) return snapshot
-            }
-          } catch (error) {
-            console.error(`[${NAME}] session.snapshotEvents() failed`, error)
+        // 会话事件：DSH 0.3.x 的非弃用读取 API 是异步 readEvents()；旧版回退
+        // snapshotEvents()（0.3.x 已标 deprecated），再退回旧 events 数组（issue #16/#1）。
+        let sessionEvents = []
+        try {
+          if (typeof session.readEvents === 'function') {
+            const read = await session.readEvents()
+            if (Array.isArray(read)) sessionEvents = read
+          } else if (typeof session.snapshotEvents === 'function') {
+            const snapshot = session.snapshotEvents()
+            if (Array.isArray(snapshot)) sessionEvents = snapshot
+          } else if (Array.isArray(session.events)) {
+            sessionEvents = session.events
           }
-          return Array.isArray(session.events) ? session.events : []
-        })()
+        } catch (error) {
+          console.error(`[${NAME}] 读取会话事件失败（继续按无事件处理）`, error)
+        }
         // 会话工作目录：相对路径快照解析的基准（DSH 0.2.x 在 SessionHeader.cwd）
         const sessionHeader = session.header && typeof session.header === 'object' ? session.header : null
         const sessionCwd = (sessionHeader && typeof sessionHeader.cwd === 'string' && sessionHeader.cwd)
